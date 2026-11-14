@@ -69,3 +69,5 @@
 .school-photo{display:block;width:100%;height:auto}
 
 .tutor-reply-text{font-size:17px;line-height:1.52;color:#27334d;font-weight:500;white-space:pre-wrap;overflow-wrap:anywhere}.tutor-equation{max-width:100%;overflow-x:auto;overflow-y:hidden;padding:4px 2px}.tutor-equation .katex-display{margin:.5em 0;text-align:left}.spoken-answer{margin-top:10px;font-size:12px;color:#59647b}.spoken-answer summary{cursor:pointer}.spoken-answer p{margin-top:8px;font-size:14px}.conversation-item{min-width:0}@media(max-width:600px){.tutor-reply-text{font-size:15px}}
+
+.tutor-equation{display:inline-block;vertical-align:middle;padding:3px 2px}.tutor-equation .katex{font-size:1.12em}

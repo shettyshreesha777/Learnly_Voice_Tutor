@@ -118,10 +118,7 @@ export function VoiceTutor({ settings }: Props) {
         user_name: settings.studentName.trim().slice(0, 60) || "Student",
       };
 
-      const audioInterface = new BrowserAudioInterface(16000, {
-        // A moderate prebuffer improves smoothness on normal home Wi-Fi without adding excessive delay.
-        prebufferMs: 900,
-      });
+      const audioInterface = new BrowserAudioInterface(16000);
 
       const agent = new ConversationAgent({
         apiKey: "",
