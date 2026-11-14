@@ -1,20 +1,5 @@
 # Learnly · Sarvam AI Voice Tutor
 
-## Voice timing fixes
-
-The microphone and speakers are prepared before connecting to the voice agent.
-The complete greeting/reply is collected before playback, followed by a 1.2-second
-pause; each reply plays as one continuous audio buffer. The microphone opens
-after the introduction, preventing startup noise from cutting off its first words.
-Later replies also wait for 1.8 seconds of acoustic quiet. This deliberately adds
-latency in exchange for complete playback. The speaking indicator follows the
-actual audio, and interrupted/stopped replies are cancelled.
-For full-question recognition, also set the Sarvam agent's **Eagerness to respond
-to Patient**, enable end-of-turn detection where available, and commit the version.
-The SDK does not expose those server settings as browser session overrides.
-See [voice reliability and verification](docs/voice-reliability.md) for the cause,
-vendor comparison, configuration steps, limitations, and microphone test cases.
-
 This version keeps the original ElevenLabs project's student-facing UI (large animated mic/orb, Start voice lesson control, speaking/listening states, multilingual settings, and an in-lesson transcript) but connects audio to the **Sarvam Voice Agent configured in your Sarvam dashboard**.
 
 ## Requirements
@@ -47,7 +32,7 @@ The starting language is also sent using `initial_language_name`; the selected l
 
 - Uses `sarvam-conv-ai-sdk/browser` with `ConversationAgent` and `BrowserAudioInterface` for a single real-time voice session.
 - The large orb and **Start voice lesson** button are the primary interaction. Once connected, speak naturally and ask follow-up questions without stopping and recording clips.
-- The SDK handles microphone capture, server turn-taking, and interruption events. The app supplies buffered Web Audio playback through the SDK's public audio interface. The old manual STT → Chat Completion → separate `new Audio()` TTS path is not used by the voice UI, avoiding overlapping audio elements.
+- The SDK owns microphone capture, turn-taking, interruptions, and audio playback. The old manual STT → Chat Completion → separate `new Audio()` TTS path is not used by the voice UI, avoiding overlapping audio elements.
 - The conversation transcript is kept in the card while the page remains open, persists when you stop and restart a lesson, filters adjacent exact duplicate transcript events, and scrolls to the newest turn automatically. Transcript role handling does not rely on the optional runtime `Role` enum export.
 - Sarvam API keys stay server-side. The SDK sends runtime requests through `/api/sarvam/*`, which proxies only to Sarvam's fixed `apps.sarvam.ai/api/app-runtime` host.
 - Cleanup stops the agent on Stop and component unmount. Session start is locked to prevent duplicate sessions.

@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import Image from "next/image";
 import { BookOpen, ChevronDown, Globe2, Sparkles, GraduationCap, ShieldCheck, LibraryBig } from "lucide-react";
 import { VoiceTutor } from "./voice-tutor";
 import { KnowledgeManager } from "./knowledge-manager";
@@ -55,17 +56,8 @@ export function TutorApp() {
             <div><GraduationCap size={17} /><span>Age appropriate</span></div>
             <div><Globe2 size={17} /><span>English · Hindi · Kannada</span></div>
           </div>
-          <div className="school-visual" aria-label="School learning illustration">
-            <div className="school-sun" />
-            <div className="school-building">
-              <div className="school-roof" />
-              <div className="school-window w1" /><div className="school-window w2" /><div className="school-window w3" />
-              <div className="school-door" />
-              <div className="school-sign">LEARN</div>
-            </div>
-            <div className="school-tree"><span /><i /><b /></div>
-            <div className="school-tree tree-two"><span /><i /><b /></div>
-            <div className="school-ground" />
+          <div className="school-visual">
+            <Image src="/images/classroom.jpg" alt="Teacher explaining a lesson to students in a classroom, with a student raising their hand" width={1024} height={683} className="school-photo" />
           </div>
         </div>
 
