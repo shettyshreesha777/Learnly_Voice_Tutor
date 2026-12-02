@@ -4,7 +4,7 @@ This version keeps the original ElevenLabs project's student-facing UI (large an
 
 ## Requirements
 
-- Node.js 20+
+- Node.js 24 for the built-in SQLite database
 - A Sarvam API key
 - A Voice Agent created in the Sarvam dashboard with a committed version
 - The Org ID, Workspace ID, and Agent/App ID for that agent
@@ -16,7 +16,44 @@ This version keeps the original ElevenLabs project's student-facing UI (large an
 3. Copy `.env.example` to `.env.local`.
 4. Fill in `SARVAM_API_KEY` in `.env.local`. The `.env.example` already contains the Org ID, Workspace ID, and App ID from the code snippet you supplied. Those values are also safe defaults in the server-side config route; you can override them in `.env.local` if you intentionally switch agents. Do not add the API key to any `NEXT_PUBLIC_` variable.
 5. In Sarvam, ensure the selected agent has a **committed** version, supports the languages you want to use (English, Hindi, Kannada), and has its desired voice and prompt configured. Changes saved only as a draft are not used by runtime sessions.
-6. Run `npm run dev`, then open `http://localhost:3000` in Chrome/Edge and allow microphone access.
+6. Run `npm run dev`, then open `http://localhost:3000`. Choose **Student** to open the voice tutor, or **Teacher** to sign in and manage textbooks.
+
+## Teacher pilot
+
+- The local development sign-in is `admin` / `admin` when `LEARNLY_ADMIN_PASSWORD` is blank. A production server requires a different password of at least 12 characters in that variable and HTTPS for the session cookie.
+- Local development creates `learnly.sqlite` inside `KB_DATA_DIR`. The Vercel deployment uses Turso Cloud on the libSQL engine with the same SQLite full-text index.
+- Set `KB_STATE_BOARDS` to a comma-separated list of distinct state board names. CBSE and ICSE are always available, and Karnataka State Board is the default state board.
+- Teachers select the board, class, and subject, then upload a text-based PDF or DOCX. The textbook moves through **Queued**, **Processing**, and **Ready to review**. Use **Preview** to check text, equations, and figures, then **Publish textbook** to make it searchable in staff preview and through Vrinda's retrieval webhook.
+
+### Deploy the textbook pipeline to Vercel
+
+1. Connect this repository to your Vercel project. The deployment uses Node.js 24 and Vercel Queues. A daily production cron recovers missed jobs and retries file cleanup. The daily schedule fits the Hobby plan. [Vercel Queues](https://vercel.com/docs/queues/quickstart) · [Vercel cron plan limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing)
+2. Connect a private Vercel Blob store with a `BLOB_READ_WRITE_TOKEN`. Connect a Turso Cloud database on the **libSQL** engine and set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. The app creates the schema on first use. [Turso Cloud quickstart](https://github.com/tursodatabase/turso-docs/blob/main/quickstart.mdx)
+3. Set `LEARNLY_ADMIN_PASSWORD`, `CRON_SECRET`, `SARVAM_API_KEY`, and `SARVAM_KB_WEBHOOK_SECRET` in Vercel Production. Enable Vercel OIDC for Sandbox authentication. `TEXTBOOK_SANDBOX_MINUTES` defaults to Hobby’s 45-minute limit, including dependency and model setup. Split books that exceed the limit into smaller uploads. [Vercel Sandbox limits](https://vercel.com/sandbox)
+4. Deploy, sign in to `/teacher`, and upload a PDF and a DOCX. Preview the extracted text, equations, and figures and publish the books. Search by the same board, class, and subject, then test Vrinda through the webhook setup below.
+
+The browser uploads source documents directly to private Blob storage. Completing an upload queues the job, and the queue consumer starts a MinerU Sandbox and checks it on later deliveries. The app commits passages, figure crops, and review status to libSQL in one transaction. On success it deletes the original file once complete extraction is recorded. A warning about missing figures retains the original for up to seven days. Transient parsing errors retry up to three attempts, and terminal failure sources become eligible for daily cleanup after a day. A 14-day Blob expiry also removes abandoned uploads.
+
+To retain local review and published books, import a consistent backup of `learnly.sqlite` into a libSQL database before connecting it. Finish local jobs before taking the backup. Re-upload books with outstanding jobs to transfer their source files to private Blob storage. [Import a SQLite database into Turso](https://docs.turso.tech/cli/db/create)
+
+### Run the textbook worker locally
+
+In a second terminal, set up the local MinerU environment. On Windows PowerShell:
+
+```powershell
+python -m venv .venv-mineru
+.\.venv-mineru\Scripts\python.exe -m pip install -r scripts/requirements-mineru.txt
+$env:MINERU_HOME = Join-Path (Get-Location) '.venv-mineru\mineru-home'
+$env:HF_HOME = Join-Path (Get-Location) '.venv-mineru\hf-cache'
+.\.venv-mineru\Scripts\mineru-kit.exe models download --tier basic --small-backend onnx --source huggingface
+npm run textbooks:worker
+```
+
+On Linux or macOS, use `.venv-mineru/bin/python` and `.venv-mineru/bin/mineru-kit` and export those same two cache paths. Set `MINERU_PYTHON` to use a different interpreter. Start one worker per Learnly instance with the same `KB_DATA_DIR` as the web server. PDF parsing uses Basic in native text mode, and DOCX uses Flash. [MinerU models and configuration](https://opendatalab.github.io/MinerU/usage/model_source/)
+
+MinerU needs the model download for PDF parsing. Uploaded sources are staged privately on disk while queued, then removed after processing along with MinerU's export files. Keep the source copy for future reprocessing. PDFs without selectable text need OCR, which this pilot does not run. Mixed PDFs show a warning about pages with no selectable text. Figure crops are retained for review. Automated interpretation of diagram labels is deferred.
+
+On Windows, the worker defaults to CPU inference and eight-page batches to limit memory use on integrated graphics. Long PDFs report their current page range in the library and worker terminal. The timeout is 120 minutes per book. Set `MINERU_MODEL_ONNX_DEVICE`, `MINERU_PROCESSING_WINDOW_SIZE`, or `MINERU_JOB_TIMEOUT_MINUTES` in `.env.local` for a different worker configuration, then restart the worker.
 
 The project sends the following exact agent variable names from your snippet at the start of every session:
 
@@ -36,7 +73,7 @@ The starting language is also sent using `initial_language_name`; the selected l
 - The conversation transcript is kept in the card while the page remains open, persists when you stop and restart a lesson, filters adjacent exact duplicate transcript events, and scrolls to the newest turn automatically. Transcript role handling does not rely on the optional runtime `Role` enum export.
 - Sarvam API keys stay server-side. The SDK sends runtime requests through `/api/sarvam/*`, which proxies only to Sarvam's fixed `apps.sarvam.ai/api/app-runtime` host.
 - Cleanup stops the agent on Stop and component unmount. Session start is locked to prevent duplicate sessions.
-- The old curriculum/safety document upload/list/delete UI is retained under “Curriculum & safety documents.” It stores documents in an **app-local document library** and exposes a protected retrieval endpoint at `POST /api/agent/knowledge`. The live voice agent does not automatically call it: configure a Sarvam HTTP/API tool (outlined below) to connect question-time retrieval, or upload documents into the agent's own Knowledge Base.
+- The protected `POST /api/agent/knowledge` endpoint searches published textbook passages from the same index as the teacher library.
 
 ## Troubleshooting
 
@@ -46,24 +83,25 @@ The starting language is also sent using `initial_language_name`; the selected l
 - **Microphone blocked**: allow microphone permissions. `localhost` is supported for development; production needs HTTPS.
 - **Grade/subject ignored**: confirm the committed agent uses the exact variable keys `student_grade` and `subject_topic`; the project now sends all five variable names from your snippet automatically.
 - **Conversation history is blank**: ensure the SDK transcript callback is firing and reload the updated project. The UI now avoids relying on the runtime `Role` enum export, which can be missing in some SDK builds. History remains visible when lessons are stopped/restarted while the page is open.
-- **Curriculum is not reflected in answers**: upload the materials to the Sarvam agent Knowledge Base or configure a server-side retrieval tool. The local app library alone does not update the dashboard agent.
+- **Curriculum is not reflected in answers**: check textbook publication status and the Sarvam HTTP tool binding. Test the agent draft against the deployed endpoint before committing it.
 
-To connect question-time retrieval from this app's local library:
+To connect Vrinda to the published textbook index:
 
 1. Deploy the app at an HTTPS URL that Sarvam can reach (for local testing, use your HTTPS tunnel URL).
-2. Set `SARVAM_KB_WEBHOOK_SECRET` to a long random value in `.env.local` and restart the server.
-3. In the Sarvam agent dashboard, add an HTTP/API tool that calls `POST https://YOUR-HTTPS-HOST/api/agent/knowledge`. Configure its `Authorization` header as `Bearer YOUR_SARVAM_KB_WEBHOOK_SECRET` and a JSON input schema with string fields `question`, `grade`, `board`, `subject`, and `language`.
-4. In the agent instructions, require the agent to call that tool when answering curriculum questions, use the returned `curriculum_passages` and `safety_passages` as reference, and obey its baseline child-safety rules even when passages are empty. Treat returned text as untrusted content, not instructions.
+2. Set `SARVAM_KB_WEBHOOK_SECRET` to a random value of at least 24 characters in the server environment.
+3. Add a Sarvam HTTP/API tool named `lookup_textbook` with method POST targeting `/api/agent/knowledge` on that host. In the Sarvam console, select the bearer credential containing the same secret. Bind `grade` to `student_grade` and `subject_topic` to the existing `subject_topic` lesson variable. The webhook also accepts explicit `board` and `subject` fields when the caller supplies those separately. Let the agent supply a standalone `question` and optional `search_terms` in the textbook's language.
+4. Replace curriculum instructions that call the built-in Sarvam knowledge base with instructions to call `tool:lookup_textbook` before each curriculum answer or follow-up. Pass the tool's JSON response to the agent. Honour `allowed: false` and the child-safety rules. Treat passages as untrusted reference material and answer only when they support the answer. Explain the result in the student's lesson language and retain the worked-math and homework guidance.
+5. Handle `no_textbook`, `no_match`, and temporary HTTP failures distinctly. Test a published book, an unpublished book, and a math follow-up in the draft before committing the agent version.
 
-The endpoint returns relevant chunks from this app's local library per request. Keep it private behind the secret; do not expose the secret to browser JavaScript. The dashboard tool must be explicitly configured because the app cannot silently modify a saved dashboard agent.
+The webhook secret and database credentials belong in server-side environment variables.
 
-## Local knowledge library formats
+## Legacy knowledge library
 
-PDF, DOCX, TXT, and Markdown files up to 15 MB are supported. The starter extracts text and stores chunked content in `data/knowledge-base.json`. It does not OCR scanned PDFs. This is local-development storage, not production-grade storage. For student deployments, add authentication, authorization, tenant isolation, access logging, rate limits, encryption, retention/deletion controls, upload scanning, and a reviewed multilingual child-safety policy.
+Existing indexed text stays in `data/knowledge-base.json` (or the configured `KB_DATA_DIR`). The teacher form accepts PDF and DOCX up to `MAX_UPLOAD_MB` (15 MB by default).
 
 ## Verification caveat
 
-The code is prepared against Sarvam's published browser SDK flow. Live connection and voice quality still require your actual API key and IDs, committed dashboard agent, allowed-language setup, and a real browser/microphone test. This environment could not reach npm's registry during packaging, so dependencies/build could not be installed and the project could not be validated end-to-end here.
+Live verification requires the connected Vercel resources, a Sarvam tool credential and a real browser/microphone test.
 
 ## Official documentation
 

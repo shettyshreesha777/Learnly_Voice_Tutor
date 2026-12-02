@@ -1,1 +1,7 @@
-import {NextResponse} from "next/server";import {listDocuments} from "@/lib/kb";export const runtime="nodejs";export async function GET(){return NextResponse.json({documents:await listDocuments()});}
+import { listDocuments } from "@/lib/kb";
+import { currentTeacher } from "@/lib/teacher-auth";
+
+export async function GET() {
+  if (!(await currentTeacher())) return Response.json({ error: "Teacher sign-in required." }, { status: 401 });
+  return Response.json({ documents: await listDocuments() }, { headers: { "Cache-Control": "no-store" } });
+}

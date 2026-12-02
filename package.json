@@ -2,13 +2,21 @@
   "name": "sarvam-ai-voice-tutor",
   "version": "2.0.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "textbooks:worker": "node scripts/textbook-worker.mts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@vercel/blob": "^2.9.0",
+    "@vercel/queue": "^0.11.1",
+    "@vercel/sandbox": "^5.1.0",
     "katex": "^0.19.1",
     "lucide-react": "^0.468.0",
     "mammoth": "^1.9.1",

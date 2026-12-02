@@ -1,0 +1,10 @@
+{
+  "crons": [
+    { "path": "/api/knowledge/jobs", "schedule": "0 2 * * *" }
+  ],
+  "functions": {
+    "app/api/knowledge/jobs/consumer/route.ts": {
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "textbook-parsing" }]
+    }
+  }
+}
