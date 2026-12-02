@@ -120,7 +120,9 @@ export const bookQuery = `
 
 export const passageFields = `
   p.id, p.page, p.heading, p.kind, p.text,
-  (SELECT group_concat(f.id ORDER BY f.id) FROM textbook_figures f WHERE f.passage_id = p.id) AS figure_ids
+  (SELECT group_concat(id) FROM (
+    SELECT id FROM textbook_figures WHERE passage_id = p.id ORDER BY id
+  )) AS figure_ids
 `;
 
 export function listTextbooks() {
