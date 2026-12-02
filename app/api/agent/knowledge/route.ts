@@ -9,11 +9,12 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 function hasValidSecret(request: NextRequest) {
-  const secret = process.env.SARVAM_KB_WEBHOOK_SECRET;
-  if (!secret || secret.length < 24) return false;
   const actual = Buffer.from(request.headers.get("authorization") || "", "utf8");
-  const expected = Buffer.from(`Bearer ${secret}`, "utf8");
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  return [process.env.SARVAM_TEXTBOOK_WEBHOOK_SECRET, process.env.SARVAM_KB_WEBHOOK_SECRET].some(secret => {
+    if (!secret || secret.length < 24) return false;
+    const expected = Buffer.from(`Bearer ${secret}`, "utf8");
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  });
 }
 
 export async function POST(request: NextRequest) {

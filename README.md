@@ -88,7 +88,7 @@ The starting language is also sent using `initial_language_name`; the selected l
 To connect Vrinda to the published textbook index:
 
 1. Deploy the app at an HTTPS URL that Sarvam can reach (for local testing, use your HTTPS tunnel URL).
-2. Set `SARVAM_KB_WEBHOOK_SECRET` to a random value of at least 24 characters in the server environment.
+2. Set `SARVAM_TEXTBOOK_WEBHOOK_SECRET` or `SARVAM_KB_WEBHOOK_SECRET` to a random value of at least 24 characters in the server environment. Use the selected value for the tool credential.
 3. Add a Sarvam HTTP/API tool named `lookup_textbook` with method POST targeting `/api/agent/knowledge` on that host. In the Sarvam console, select the bearer credential containing the same secret. Bind `grade` to `student_grade` and `subject_topic` to the existing `subject_topic` lesson variable. The webhook also accepts explicit `board` and `subject` fields when the caller supplies those separately. Let the agent supply a standalone `question` and optional `search_terms` in the textbook's language.
 4. Replace curriculum instructions that call the built-in Sarvam knowledge base with instructions to call `tool:lookup_textbook` before each curriculum answer or follow-up. Pass the tool's JSON response to the agent. Honour `allowed: false` and the child-safety rules. Treat passages as untrusted reference material and answer only when they support the answer. Explain the result in the student's lesson language and retain the worked-math and homework guidance.
 5. Handle `no_textbook`, `no_match`, and temporary HTTP failures distinctly. Test a published book, an unpublished book, and a math follow-up in the draft before committing the agent version.
