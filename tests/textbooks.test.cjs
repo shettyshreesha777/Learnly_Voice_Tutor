@@ -108,7 +108,7 @@ test("hosted textbook extraction commits before source cleanup and stays private
     message: null,
   }));
   t.mock.method(Sandbox, "get", async () => ({
-    getCommand: async () => ({ exitCode: 0 }),
+    getCommand: async () => ({ exitCode: null, wait: async () => ({ exitCode: 0 }) }),
     readFileToBuffer: async ({ path }) => path.endsWith(".json") ? manifest : Buffer.from([1, 2, 3]),
     stop: async () => {},
   }));

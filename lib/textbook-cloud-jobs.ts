@@ -199,14 +199,23 @@ export async function processCloudTextbook(id: number) {
     if (job.sandbox_id && job.command_id) {
       sandbox = await Sandbox.get({ name: job.sandbox_id });
       const command = await sandbox.getCommand(job.command_id);
-      if (command.exitCode === null) {
+      let exitCode = command.exitCode;
+      if (exitCode === null) {
+        const signal = AbortSignal.timeout(3000);
+        try {
+          exitCode = (await command.wait({ signal })).exitCode;
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
+      }
+      if (exitCode === null) {
         await reschedule(job, sandbox.name, command.cmdId);
         stop = false;
         return;
       }
-      if (command.exitCode !== 0) {
+      if (exitCode !== 0) {
         const stderr = await command.stderr().catch(() => "");
-        console.error("MinerU command exited", command.exitCode, stderr.slice(-2000));
+        console.error("MinerU command exited", exitCode, stderr.slice(-2000));
         throw new Error("MinerU command failed.");
       }
       const result = await readParseResult(sandbox);
