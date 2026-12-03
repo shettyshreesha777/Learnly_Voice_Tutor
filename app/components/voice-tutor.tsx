@@ -9,6 +9,7 @@ import {
   InteractionType,
 } from "sarvam-conv-ai-sdk/browser";
 
+import { AudioDrain } from "@/lib/voice/audio-drain";
 import { TutorReply } from "./tutor-reply";
 import type { MathTurn } from "@/lib/math-display";
 
@@ -25,7 +26,8 @@ function cleanMessage(text: string) {
   return text
     .replace(/<\/?(?:female|male|warm|encouraging|friendly|teacher|calm|patient)[^>]*>/gi, "")
     .replace(/\[(?:female|male|warm|encouraging|friendly|teacher|calm|patient)[^\]]*\]/gi, "")
-    .replace(/\s{2,}/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[^\S\n]+/g, " ")
     .trim();
 }
 
@@ -40,6 +42,9 @@ export function VoiceTutor({ settings }: Props) {
   const [error, setError] = useState("");
   const [chat, setChat] = useState<ChatItem[]>([]);
   const [isMuted, setIsMuted] = useState(false);
+  const [isFinishing, setIsFinishing] = useState(false);
+  const [sessionDetails, setSessionDetails] = useState("");
+  const finishAbortRef = useRef<AbortController | null>(null);
   const [statusMessage, setStatusMessage] = useState("");
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig | null>(null);
   const [configLoading, setConfigLoading] = useState(true);
@@ -50,19 +55,20 @@ export function VoiceTutor({ settings }: Props) {
   const sessionTurns = useRef<MathTurn[]>([]);
   const conversationPanelRef = useRef<HTMLDivElement | null>(null);
 
-  const active = agentState === AgentState.CONNECTED || agentState === AgentState.LISTENING || agentState === AgentState.SPEAKING;
+  const active = isFinishing || agentState === AgentState.CONNECTED || agentState === AgentState.LISTENING || agentState === AgentState.SPEAKING;
   const connecting = configLoading || agentState === AgentState.CONNECTING || startLockRef.current;
   const listening = agentState === AgentState.LISTENING;
   const speaking = agentState === AgentState.SPEAKING;
 
   const displayState = useMemo(() => {
+    if (isFinishing) return { label: "Finishing the last reply…", tone: "speaking" };
     if (configLoading) return { label: "Preparing your teacher…", tone: "connecting" };
     if (connecting) return { label: "Connecting to your teacher…", tone: "connecting" };
     if (speaking) return { label: "Your teacher is speaking", tone: "speaking" };
     if (listening || active) return { label: "I’m listening", tone: "listening" };
     if (agentState === AgentState.ERROR) return { label: "Connection needs attention", tone: "idle" };
     return { label: "Ready when you are", tone: "idle" };
-  }, [configLoading, connecting, speaking, listening, active, agentState]);
+  }, [configLoading, connecting, speaking, listening, active, agentState, isFinishing]);
 
   useEffect(() => {
     let cancelled = false;
@@ -89,6 +95,7 @@ export function VoiceTutor({ settings }: Props) {
 
   useEffect(() => {
     return () => {
+      finishAbortRef.current?.abort();
       const current = agentRef.current;
       agentRef.current = null;
       if (current) void current.stop().catch(() => undefined);
@@ -100,6 +107,8 @@ export function VoiceTutor({ settings }: Props) {
     startLockRef.current = true;
     sessionTurns.current = [];
     setError("");
+    setSessionDetails("");
+    setIsFinishing(false);
     setStatusMessage("Preparing your voice lesson…");
     setAgentState(AgentState.CONNECTING);
     setIsMuted(false);
@@ -114,11 +123,38 @@ export function VoiceTutor({ settings }: Props) {
         call_summary: "New tutoring session. No earlier lesson summary is available.",
         student_grade: settings.grade,
         subject_topic: `${settings.subject} curriculum (${settings.board})`,
-        tutoring_outcome: `Help the student understand ${settings.subject} at ${settings.grade} level using clear, age-appropriate explanations, examples, and checks for understanding. Use ${settings.language}.`,
+        tutoring_outcome: `Teach ${settings.subject} at ${settings.grade} level in ${settings.language} using clear examples and checks for understanding. For math calculations, explain one operation per step. Start each step with a spoken cue like First, Next, or So in the lesson language. State the equation and why it follows. Speak the math naturally.`,
         user_name: settings.studentName.trim().slice(0, 60) || "Student",
       };
 
       const audioInterface = new BrowserAudioInterface(16000);
+
+      const drain = new AudioDrain();
+      const finishAbort = new AbortController();
+      finishAbortRef.current = finishAbort;
+      let finishing = false;
+      let cleaningUp = false;
+      let endDescription = "The tutor ended this session.";
+      let interactionId = "";
+      const finishRemote = async () => {
+        if (finishing || stopLockRef.current || agentRef.current !== agent) return;
+        finishing = true;
+        setIsFinishing(true);
+        agent.mute();
+        setStatusMessage("The session has ended. Finishing audio already received…");
+        const result = await drain.finish(finishAbort.signal);
+        if (result === "cancelled" || agentRef.current !== agent) return;
+        // Only tear down SDK output after its queued audio has had time to play.
+        cleaningUp = true;
+        await agent.stop().catch(() => undefined);
+        if (agentRef.current !== agent) return;
+        agentRef.current = null;
+        setAgentState(AgentState.IDLE);
+        setIsMuted(false);
+        setIsFinishing(false);
+        setStatusMessage(`${endDescription} Start a new lesson to continue; your chat remains visible.`);
+        if (result === "incomplete") setError("The audio stream ended without a completed reply. The text may contain words the tutor could not finish speaking.");
+      };
 
       const agent = new ConversationAgent({
         apiKey: "",
@@ -137,7 +173,34 @@ export function VoiceTutor({ settings }: Props) {
           agent_variables: agentVariables,
         },
         audioInterface,
+        audioCallback: async message => {
+          if (agentRef.current !== agent) return;
+          drain.packet(message.audio_base64, String(message.status), 16000);
+          if (String(message.status) === "failed") setError("Sarvam could not finish generating this spoken reply. Its text may still be visible.");
+        },
+        telemetryCallback: event => {
+          if (agentRef.current !== agent) return;
+          const properties = event.properties as Record<string, unknown>;
+          if (event.name === "interaction_connected") interactionId = String(properties.interactionId ?? "");
+          if (event.name === "user_interrupted") drain.interrupt();
+          if (event.name === "ws_disconnected") {
+            // Keep only closure metadata, never URLs, credentials or audio.
+            const code = typeof properties.code === "number" ? properties.code : undefined;
+            setSessionDetails(`Connection closed${code ? ` (code ${code})` : ""}${interactionId ? `. Session: ${interactionId}` : ""}.`);
+          }
+          if (event.name === "session_ended" && !stopLockRef.current && !cleaningUp) {
+            {
+              const by = String(properties.initiatedBy ?? "unknown");
+              endDescription = by === "agent" ? "Sarvam ended the session." : by === "network" ? "The voice connection closed." : "The voice session ended unexpectedly.";
+              const duration = typeof properties.durationMs === "number" ? Math.round(properties.durationMs / 1000) : undefined;
+              const reason = typeof properties.reason === "string" ? properties.reason.slice(0, 200) : "not supplied";
+              setSessionDetails(`Ended by: ${by}. Reason: ${reason}.${duration !== undefined ? ` Duration: ${duration}s.` : ""}${interactionId ? ` Session: ${interactionId}.` : ""}`);
+            }
+            void finishRemote();
+          }
+        },
         stateCallback: (nextState) => {
+          if (agentRef.current !== agent || finishing) return;
           setAgentState(nextState);
           if (nextState === AgentState.CONNECTED || nextState === AgentState.LISTENING) {
             setStatusMessage("You’re connected. Ask your question out loud; you can ask follow-ups naturally.");
@@ -171,9 +234,8 @@ export function VoiceTutor({ settings }: Props) {
           setStatusMessage("Connected. Start speaking whenever you’re ready.");
         },
         endCallback: async () => {
-          setAgentState(AgentState.IDLE);
-          setIsMuted(false);
-          agentRef.current = null;
+          // Do not await here: agent.stop() itself invokes this callback.
+          if (!finishing && !stopLockRef.current) void finishRemote();
         },
       });
 
@@ -186,6 +248,7 @@ export function VoiceTutor({ settings }: Props) {
       const message = cause instanceof Error ? cause.message : "Could not start the voice tutor.";
       setError(message);
       setStatusMessage("The lesson did not start. Check the configuration and try again.");
+      finishAbortRef.current?.abort();
       const current = agentRef.current;
       agentRef.current = null;
       if (current) await current.stop().catch(() => undefined);
@@ -203,6 +266,8 @@ export function VoiceTutor({ settings }: Props) {
       return;
     }
     stopLockRef.current = true;
+    finishAbortRef.current?.abort();
+    setIsFinishing(false);
     setStatusMessage("Ending lesson and releasing the microphone…");
     try {
       await current.stop();
@@ -263,13 +328,15 @@ export function VoiceTutor({ settings }: Props) {
 
       <div className="voice-controls">
         {active ? <>
-          <button className="round-control" onClick={toggleMute} title={isMuted ? "Unmute microphone" : "Mute microphone"} aria-label={isMuted ? "Unmute microphone" : "Mute microphone"}>{isMuted ? <MicOff size={19} /> : <Mic size={19} />}</button>
+          <button className="round-control" onClick={toggleMute} disabled={isFinishing} title={isMuted ? "Unmute microphone" : "Mute microphone"} aria-label={isMuted ? "Unmute microphone" : "Mute microphone"}>{isMuted ? <MicOff size={19} /> : <Mic size={19} />}</button>
           <button className="end-button" onClick={() => void stop()} disabled={stopLockRef.current}><PhoneOff size={17} /> End lesson</button>
           <div className="round-control ghost" title="Conversation history"><MessageCircle size={18} /></div>
         </> : <button className="start-button" onClick={() => void start()} disabled={connecting || configLoading || !runtimeConfig}>{configLoading ? "Preparing…" : connecting ? "Connecting…" : runtimeConfig ? "Start voice lesson" : "Check configuration"}<span><Mic size={18} /></span></button>}
       </div>
 
       {currentStatus && <div className={error ? "error-box" : "session-status"} role={error ? "alert" : "status"}>{error && <AlertCircle size={14} />}<span>{currentStatus}</span></div>}
+
+      {sessionDetails && <details className="session-status"><summary>Session details</summary><p>{sessionDetails}</p></details>}
 
       <div ref={conversationPanelRef} className="conversation-panel" aria-live="polite">
         <div className="conversation-heading"><MessageCircle size={16} /><span>Conversation history</span><span className="conversation-hint">This visit</span></div>

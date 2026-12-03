@@ -49,17 +49,57 @@ test('preserves exact original spans and parses fractions, roots, powers, mixed 
  }
  assert.deepEqual(formulas('one and one half'),['1\\frac{1}{2}']);
 });
+const React=require('react'),{renderToStaticMarkup}=require('react-dom/server');
+const filename=path.join(__dirname,'../app/components/tutor-reply.tsx');
+const replySource=fs.readFileSync(filename,'utf8');
+const replyModule={exports:{}};
+const replyJs=ts.transpileModule(replySource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText;
+new Function('require','module','exports',replyJs)(id=>id==='@/lib/local-math'?{formatLocalMath,hasMathContext}:require(id),replyModule,replyModule.exports);
+function renderReply(text,question){
+ const turns=[{role:'user',text:question},{role:'agent',text}];
+ return renderToStaticMarkup(React.createElement(replyModule.exports.TutorReply,{text,turns}));
+}
+
 test('actual TutorReply renders MathML without any network request',()=>{
- const React=require('react'),{renderToStaticMarkup}=require('react-dom/server');
- const filename=path.join(__dirname,'../app/components/tutor-reply.tsx');
- const js=ts.transpileModule(fs.readFileSync(filename,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText;
- const m={exports:{}};
- new Function('require','module','exports',js)(id=>id==='@/lib/local-math'?{formatLocalMath}:require(id),m,m.exports);
  const text='We write that as one over four.';
- const turns=[{role:'user',text:'Teach me fractions.'},{role:'agent',text}];
- const html=renderToStaticMarkup(React.createElement(m.exports.TutorReply,{text,turns}));
+ const html=renderReply(text,'Teach me fractions.');
  assert.match(html,/<mfrac>/);assert.match(html,/Original spoken answer/);assert.match(html,/one over four/);
- const ordinary=renderToStaticMarkup(React.createElement(m.exports.TutorReply,{text:'There were four children.',turns:[{role:'user',text:'Tell me a story.'}]}));
+ const ordinary=renderReply('First, there were four children. Next, they went outside.','Tell me a story.');
  assert.doesNotMatch(ordinary,/<math/);
- assert.doesNotMatch(fs.readFileSync(filename,'utf8'),/fetch\(/);
+ assert.doesNotMatch(ordinary,/<ol/);
+ assert.doesNotMatch(replySource,/fetch\(/);
+});
+
+test('geometry transcript preserves the stated calculations in three numbered steps',()=>{
+ const text='Let us work it out. First, angle b is one hundred eighty degrees minus one hundred twenty degrees, which equals sixty degrees. Next, angle f is seventy degrees. So, the lines are not parallel.';
+ const question='Are the lines in Fig. 5.27 parallel if angle a is 120 degrees and angle f is 70 degrees?';
+ assert.deepEqual(format(text,question).expressions.map(item=>item.latex),[
+  '\\angle b = 180^{\\circ} - 120^{\\circ} = 60^{\\circ}',
+  '\\angle f = 70^{\\circ}',
+ ]);
+ const html=renderReply(text,question);
+ assert.equal((html.match(/<li>/g)||[]).length,3);
+ assert.equal((html.match(/class="katex-display"/g)||[]).length,2);
+ assert.match(html,/tutor-steps-intro">Let us work it out\.<\/div>/);
+ assert.match(html,/Original spoken answer/);
+});
+
+test('numbered lines keep equations with their step and format simple algebra',()=>{
+ const text='Step 1:\nWrite the equation.\n2x - 3 = 7.\nStep 2:\nAdd three to both sides.\n2x = 10.';
+ const question='Solve 2x - 3 = 7.';
+ assert.deepEqual(format(text,question).expressions.filter(item=>item.latex.includes('=')).map(item=>item.latex),['2x - 3 = 7','2x = 10']);
+ const html=renderReply(text,question);
+ assert.equal((html.match(/<li>/g)||[]).length,2);
+ assert.equal((html.match(/class="katex-display"/g)||[]).length,2);
+});
+
+test('Hindi and Kannada cues group symbolic math and leave other dates as prose',()=>{
+ for(const [text,question] of [
+  ['पहले, कोण B = ६०°. फिर, कोण F = ७०°.','कोणों की तुलना करें।'],
+  ['ಮೊದಲು, ಕೋನ B = ೬೦°. ನಂತರ, ಕೋನ F = ೭೦°.','ಕೋನಗಳನ್ನು ಹೋಲಿಸಿ.'],
+ ]){
+  assert.deepEqual(format(text,question).expressions.map(item=>item.latex),['\\angle B = 60^{\\circ}','\\angle F = 70^{\\circ}']);
+  assert.equal((renderReply(text,question).match(/<li>/g)||[]).length,2);
+ }
+ assert.equal(format('First, school starts in 2025-26. Next, check the calendar.','When does school start?').isMath,false);
 });
