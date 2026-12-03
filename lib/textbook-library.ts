@@ -15,10 +15,16 @@ export async function textbookPreview(id: number, after: number) {
   if (!hostedTextbooks()) return local.textbookPreview(id, after);
   const [book] = await rows<Textbook>(local.bookQuery + " WHERE t.id = ?", [id]);
   if (!book) return null;
+  const [cursor] = after ? await rows<{ page: number | null }>(
+    "SELECT page FROM textbook_passages WHERE textbook_id = ? AND id = ?", [id, after],
+  ) : [];
+  if (after && !cursor) return { book, passages: [], hasMore: false };
+  const page = cursor?.page ?? 0;
   const passages = await rows<TextbookPassage>(`
     SELECT ${local.passageFields} FROM textbook_passages p
-    WHERE p.textbook_id = ? AND p.id > ? ORDER BY p.id LIMIT 31
-  `, [id, after]);
+    WHERE p.textbook_id = ? AND (coalesce(p.page, 0), p.id) > (?, ?)
+    ORDER BY coalesce(p.page, 0), p.id LIMIT 31
+  `, [id, page, after]);
   return { book, passages: passages.slice(0, 30), hasMore: passages.length > 30 };
 }
 

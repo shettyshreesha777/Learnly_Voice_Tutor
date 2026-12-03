@@ -29,10 +29,12 @@ This version keeps the original ElevenLabs project's student-facing UI (large an
 
 1. Connect this repository to your Vercel project. The deployment uses Node.js 24 and Vercel Queues. A daily production cron recovers missed jobs and retries file cleanup. The daily schedule fits the Hobby plan. [Vercel Queues](https://vercel.com/docs/queues/quickstart) · [Vercel cron plan limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing)
 2. Connect a private Vercel Blob store with a `BLOB_READ_WRITE_TOKEN`. Connect a Turso Cloud database on the **libSQL** engine and set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. The app creates the schema on first use. [Turso Cloud quickstart](https://github.com/tursodatabase/turso-docs/blob/main/quickstart.mdx)
-3. Set `LEARNLY_ADMIN_PASSWORD`, `CRON_SECRET`, `SARVAM_API_KEY`, and `SARVAM_KB_WEBHOOK_SECRET` in Vercel Production. Enable Vercel OIDC for Sandbox authentication. `TEXTBOOK_SANDBOX_MINUTES` defaults to Hobby’s 45-minute limit, including dependency and model setup. Split books that exceed the limit into smaller uploads. [Vercel Sandbox limits](https://vercel.com/sandbox)
+3. Set `LEARNLY_ADMIN_PASSWORD`, `CRON_SECRET`, `SARVAM_API_KEY`, and `SARVAM_KB_WEBHOOK_SECRET` in Vercel Production. Enable Vercel OIDC for Sandbox authentication. `TEXTBOOK_SANDBOX_MINUTES` defaults to Hobby’s 45-minute limit per job, including dependency and model setup. `MAX_UPLOAD_MB` defaults to 100 on Vercel. An existing environment override still takes precedence. [Vercel Sandbox limits](https://vercel.com/sandbox)
 4. Deploy, sign in to `/teacher`, and upload a PDF and a DOCX. Preview the extracted text, equations, and figures and publish the books. Search by the same board, class, and subject, then test Vrinda through the webhook setup below.
 
-The browser uploads source documents directly to private Blob storage. Completing an upload queues the job, and the queue consumer starts a MinerU Sandbox and checks it on later deliveries. The app commits passages, figure crops, and review status to libSQL in one transaction. On success it deletes the original file once complete extraction is recorded. A warning about missing figures retains the original for up to seven days. Transient parsing errors retry up to three attempts, and terminal failure sources become eligible for daily cleanup after a day. A 14-day Blob expiry also removes abandoned uploads.
+The browser uploads the original once to private Blob storage. The first MinerU Sandbox discovers the PDF page count and starts its first range. Each additional range gets a Sandbox with a short-lived read URL scoped to the original. `TEXTBOOK_PAGES_PER_JOB` defaults to 25 and accepts 1 to 50. Smaller PDFs and DOCX files use one job. Learnly holds at most two hosted Sandbox slots across all textbooks.
+
+Each range commits its passages and figures independently. The teacher previews all ranges as one book in original page order once processing finishes. Up to three attempts are available per range. Learnly deletes the original after complete extraction. Extraction warnings about missing content or figures retain the original for up to seven days, and terminal failures become eligible for daily cleanup after a day. A 14-day Blob expiry also removes abandoned uploads.
 
 To retain local review and published books, import a consistent backup of `learnly.sqlite` into a libSQL database before connecting it. Finish local jobs before taking the backup. Re-upload books with outstanding jobs to transfer their source files to private Blob storage. [Import a SQLite database into Turso](https://docs.turso.tech/cli/db/create)
 
@@ -97,7 +99,7 @@ The webhook secret and database credentials belong in server-side environment va
 
 ## Legacy knowledge library
 
-Existing indexed text stays in `data/knowledge-base.json` (or the configured `KB_DATA_DIR`). The teacher form accepts PDF and DOCX up to `MAX_UPLOAD_MB` (15 MB by default).
+Existing indexed text stays in `data/knowledge-base.json` (or the configured `KB_DATA_DIR`).
 
 ## Verification caveat
 

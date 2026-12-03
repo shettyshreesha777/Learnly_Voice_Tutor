@@ -4,7 +4,7 @@ export function curriculumBoards() {
   return [...new Set(["CBSE", "ICSE", ...stateBoards])];
 }
 
-export function textbookLimitBytes() {
-  const megabytes = Number(process.env.MAX_UPLOAD_MB ?? 15);
-  return Number.isSafeInteger(megabytes) && megabytes > 0 ? megabytes * 1024 ** 2 : 15 * 1024 ** 2;
+export function textbookLimitBytes(defaultMegabytes = 15) {
+  const megabytes = Number(process.env.MAX_UPLOAD_MB ?? defaultMegabytes);
+  return (Number.isSafeInteger(megabytes) && megabytes > 0 ? megabytes : defaultMegabytes) * 1024 ** 2;
 }

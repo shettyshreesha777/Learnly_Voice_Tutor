@@ -18,7 +18,7 @@ export async function POST(request: Request) {
     || typeof size !== "number") {
     return Response.json({ error: "Select a board, class, subject, and textbook file." }, { status: 400 });
   }
-  const limit = textbookLimitBytes();
+  const limit = textbookLimitBytes(100);
   const error = validateTextbook({ board, grade, subject, filename, size }, curriculumBoards(), limit);
   if (error) return Response.json({ error }, { status: 400 });
   const extension = TEXTBOOK_EXTENSIONS.find(value => filename.toLowerCase().endsWith(value))!;

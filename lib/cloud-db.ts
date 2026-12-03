@@ -14,6 +14,22 @@ const cloudSchema = `
     lease TEXT,
     source_deleted INTEGER NOT NULL DEFAULT 0
   );
+  CREATE TABLE IF NOT EXISTS textbook_parse_ranges (
+    textbook_id INTEGER NOT NULL REFERENCES textbook_sandbox_jobs(textbook_id) ON DELETE CASCADE,
+    first_page INTEGER NOT NULL,
+    last_page INTEGER,
+    planned INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempt INTEGER NOT NULL DEFAULT 0,
+    sandbox_id TEXT,
+    command_id TEXT,
+    lease TEXT,
+    next_check INTEGER NOT NULL DEFAULT 0,
+    message TEXT,
+    keep_source INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (textbook_id, first_page)
+  );
+  CREATE INDEX IF NOT EXISTS textbook_ranges_status ON textbook_parse_ranges(status);
 `;
 
 let startup: ReturnType<typeof connect> | undefined;

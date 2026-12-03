@@ -1,30 +1,27 @@
-import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { readFile } from "node:fs/promises";
-import { del, get } from "@vercel/blob";
+import { BlobNotFoundError, del, head, issueSignedToken, presignUrl } from "@vercel/blob";
 import { Sandbox } from "@vercel/sandbox";
 import { cloudDatabase, cloudTransaction } from "./cloud-db.ts";
 import { textbookLimitBytes } from "./curriculum-config.ts";
 import type { TextbookSelection } from "./curriculum.ts";
 import type { ParsedPassage, TextbookJob } from "./textbook-store.ts";
-
-type CloudJob = TextbookJob & {
-  sandbox_id: string | null;
-  command_id: string | null;
-  lease: string;
-};
+import {
+  claimRanges, failRange, finishRange, managedByRanges, nextRangeCheck, pagesPerRange,
+  rescheduleRange, savePagePlan, type CloudRange,
+} from "./textbook-ranges.ts";
 
 type ParseResult = { error: string } | {
   passages: (Omit<ParsedPassage, "figures"> & { figures: string[] })[];
   message: string | null;
   missing_figures?: number;
+  keep_source?: boolean;
 };
 
 export function enqueueCloudTextbook(selection: TextbookSelection, teacherId: number, source: string, extension: TextbookJob["extension"]) {
   return cloudTransaction(async transaction => {
     const existing = await transaction.execute({
-      sql: "SELECT textbook_id FROM textbook_imports WHERE source_key = ?",
-      args: [source],
+      sql: "SELECT textbook_id FROM textbook_imports WHERE source_key = ?", args: [source],
     });
     if (existing.rows[0]) return Number(existing.rows[0].textbook_id);
     const filename = path.win32.basename(selection.filename);
@@ -34,150 +31,81 @@ export function enqueueCloudTextbook(selection: TextbookSelection, teacherId: nu
       args: [title, filename, selection.board, selection.grade, selection.subject, teacherId],
     });
     const id = Number(result.lastInsertRowid);
+    const pdf = extension === ".pdf";
     await transaction.batch([
       { sql: "INSERT INTO textbook_imports (textbook_id, source_key, extension, status) VALUES (?, ?, ?, 'queued')", args: [id, source, extension] },
-      { sql: "INSERT INTO textbook_sandbox_jobs (textbook_id) VALUES (?)", args: [id] },
+      { sql: "INSERT INTO textbook_sandbox_jobs (textbook_id, next_check) VALUES (?, ?)", args: [id, managedByRanges] },
+      { sql: "INSERT INTO textbook_parse_ranges (textbook_id, first_page, last_page, planned) VALUES (?, ?, ?, ?)",
+        args: [id, pdf ? 1 : 0, pdf ? pagesPerRange() : null, pdf ? 0 : 1] },
     ]);
     return id;
   });
 }
 
-async function claimJob(id: number) {
-  const now = Date.now();
-  return cloudTransaction(async transaction => {
-    const result = await transaction.execute({
-      sql: `
-        UPDATE textbook_sandbox_jobs SET lease = ?, next_check = ?
-        WHERE textbook_id = ? AND next_check <= ? AND EXISTS (
-          SELECT 1 FROM textbook_imports i WHERE i.textbook_id = textbook_sandbox_jobs.textbook_id
-          AND i.status IN ('queued', 'processing')
-        )
-        RETURNING textbook_id, sandbox_id, command_id, lease
-      `,
-      args: [randomUUID(), now + 6 * 60_000, id, now],
-    });
-    const job = result.rows[0];
-    if (!job) return null;
-    const claimed = await transaction.execute({
-      sql: `
-        UPDATE textbook_imports SET status = 'processing',
-          attempt = attempt + CASE WHEN status = 'queued' THEN 1 ELSE 0 END,
-          started_at = coalesce(started_at, ?)
-        WHERE textbook_id = ?
-        RETURNING source_key, extension, attempt
-      `,
-      args: [now, job.textbook_id],
-    });
-    return { ...job, ...claimed.rows[0] } as unknown as CloudJob;
-  });
-}
-
-async function reschedule(job: CloudJob, sandboxId: string, commandId: string) {
-  await (await cloudDatabase()).execute({
-    sql: `
-      UPDATE textbook_sandbox_jobs SET sandbox_id = ?, command_id = ?, lease = NULL, next_check = ?
-      WHERE textbook_id = ? AND lease = ?
-    `,
-    args: [sandboxId, commandId, Date.now() + 45_000, job.textbook_id, job.lease],
-  });
-}
-
-async function recordFailure(job: CloudJob, message: string, retry: boolean) {
-  const retrying = retry && job.attempt < 3;
-  await cloudTransaction(async transaction => {
-    const changed = await transaction.execute({
-      sql: `UPDATE textbook_sandbox_jobs
-        SET sandbox_id = NULL, command_id = NULL, lease = NULL, next_check = ?
-        WHERE textbook_id = ? AND lease = ?`,
-      args: [Date.now() + (retrying ? job.attempt * 60_000 : 24 * 60 * 60_000), job.textbook_id, job.lease],
-    });
-    if (!changed.rowsAffected) return;
-    await transaction.execute({
-      sql: "UPDATE textbook_imports SET status = ?, message = ?, started_at = NULL WHERE textbook_id = ?",
-      args: [retrying ? "queued" : "failed", retrying ? "Parsing will retry automatically." : message, job.textbook_id],
-    });
-  });
-}
-
-async function saveResult(job: CloudJob, passages: ParsedPassage[], message: string | null, keepSource: boolean) {
-  await cloudTransaction(async transaction => {
-    const changed = await transaction.execute({
-      sql: `UPDATE textbook_sandbox_jobs
-        SET lease = NULL, sandbox_id = NULL, command_id = NULL, next_check = ?
-        WHERE textbook_id = ? AND lease = ?`,
-      args: [Date.now() + (keepSource ? 7 * 24 * 60 * 60_000 : 0), job.textbook_id, job.lease],
-    });
-    if (!changed.rowsAffected) return;
-    // Explicit passage IDs let each batch store passages and figures together.
-    const result = await transaction.execute("SELECT coalesce(max(id), 0) AS last_id FROM textbook_passages");
-    let passageId = Number(result.rows[0].last_id);
-    for (let offset = 0; offset < passages.length; offset += 100) {
-      const batch = passages.slice(offset, offset + 100).map(passage => ({
-        sql: "INSERT INTO textbook_passages (id, textbook_id, page, heading, kind, text) VALUES (?, ?, ?, ?, ?, ?)",
-        args: [++passageId, job.textbook_id, passage.page, passage.heading, passage.kind, passage.text],
-      }));
-      await transaction.batch(batch);
-      for (const [index, statement] of batch.entries()) {
-        for (const image of passages[offset + index].figures) {
-          await transaction.execute({
-            sql: "INSERT INTO textbook_figures (passage_id, image) VALUES (?, ?)",
-            args: [statement.args[0], image],
-          });
-        }
-      }
-    }
-    await transaction.execute({
-      sql: "UPDATE textbook_imports SET status = 'review', message = ?, started_at = NULL WHERE textbook_id = ?",
-      args: [message, job.textbook_id],
-    });
-  });
-}
-
 class InvalidTextbook extends Error {}
 
-async function startParser(job: CloudJob, sandbox: Sandbox) {
-  const source = await get(job.source_key, { access: "private", useCache: false });
-  if (!source?.stream || source.blob.size > textbookLimitBytes()) throw new InvalidTextbook("The textbook source is missing or too large.");
-  const input = Buffer.from(await new Response(source.stream).arrayBuffer());
-  const valid = job.extension === ".pdf" ? input.subarray(0, 1024).includes("%PDF-")
-    : input.length >= 4 && input.readUInt32LE() === 0x04034b50;
-  if (!valid) throw new InvalidTextbook("The file contents do not match the selected format.");
-  const [parser, requirements] = await Promise.all([
+async function startParser(job: CloudRange, sandbox: Sandbox) {
+  const source = await head(job.source_key).catch(error => {
+    if (error instanceof BlobNotFoundError) throw new InvalidTextbook("The uploaded textbook is missing.");
+    throw error;
+  });
+  const limit = textbookLimitBytes(100);
+  if (source.size > limit) throw new InvalidTextbook("The uploaded textbook exceeds the size limit.");
+  const [parser, requirements, token] = await Promise.all([
     readFile(path.join(process.cwd(), "scripts/parse-textbook.py")),
     readFile(path.join(process.cwd(), "scripts/requirements-mineru.txt")),
+    issueSignedToken({ pathname: job.source_key, operations: ["get"], validUntil: Date.now() + 10 * 60_000 }),
   ]);
+  const { presignedUrl } = await presignUrl(token, {
+    operation: "get", pathname: job.source_key, access: "private", useCache: false,
+  });
   const inputPath = `textbook${job.extension}`;
   await sandbox.writeFiles([
-    { path: inputPath, content: input },
     { path: "parse-textbook.py", content: parser },
     { path: "requirements-mineru.txt", content: requirements },
   ]);
   return sandbox.runCommand({
     cmd: "bash",
     args: ["-ec", [
+      'curl --fail --silent --show-error --proto "=https" --max-time 300 --max-filesize "$2" --output "$1" "$TEXTBOOK_SOURCE_URL"',
+      "unset TEXTBOOK_SOURCE_URL",
       "python3 -m venv .bootstrap",
       ".bootstrap/bin/python -m pip install --disable-pip-version-check uv",
       ".bootstrap/bin/uv venv --python 3.12 .venv",
       ".bootstrap/bin/uv pip install --python .venv/bin/python -r requirements-mineru.txt",
       'if [[ "$1" == *.pdf ]]; then .venv/bin/mineru-kit models download --tier basic --small-backend onnx --source huggingface; fi',
       "mkdir -p result",
-      'exec .venv/bin/python -u parse-textbook.py "$1" result',
-    ].join("\n"), "parse-textbook", inputPath],
+      'exec .venv/bin/python -u parse-textbook.py "$1" result "$3" "$4"',
+    ].join("\n"), "parse-textbook", inputPath, String(limit), String(job.first_page), String(job.last_page ?? 0)],
     env: {
+      TEXTBOOK_SOURCE_URL: presignedUrl,
       MINERU_TELEMETRY_DISABLED: "1", MINERU_MODEL_ONNX_DEVICE: "cpu", MINERU_PROCESSING_WINDOW_SIZE: "8",
     },
     detached: true,
   });
 }
 
-async function readParseResult(sandbox: Sandbox) {
+async function readPagePlan(job: CloudRange, sandbox: Sandbox) {
+  if (job.planned) return;
+  const manifest = await sandbox.readFileToBuffer({ path: "result/learnly-plan.json" });
+  if (!manifest) return;
+  const { total_pages } = JSON.parse(manifest.toString("utf8"));
+  if (!Number.isSafeInteger(total_pages) || total_pages <= 0) throw new Error("Invalid PDF page count.");
+  await savePagePlan(job, total_pages);
+}
+
+async function readParseResult(job: CloudRange, sandbox: Sandbox) {
   const manifest = await sandbox.readFileToBuffer({ path: "result/learnly-result.json" });
   if (!manifest) throw new Error("The parser did not produce a result.");
   const result = JSON.parse(manifest.toString("utf8")) as ParseResult;
   if ("error" in result) throw new InvalidTextbook(result.error);
+  if (!job.planned) throw new Error("The parser did not produce a PDF page plan.");
   const passages: ParsedPassage[] = [];
   for (let offset = 0; offset < result.passages.length; offset += 16) {
     passages.push(...await Promise.all(result.passages.slice(offset, offset + 16).map(async passage => {
+      if (job.first_page && (passage.page === null || passage.page < job.first_page || passage.page > job.last_page!)) {
+        throw new Error("The parser returned a passage outside its page range.");
+      }
       const figures = await Promise.all(passage.figures.map(async name => {
         if (!/^figure-\d+\.webp$/.test(name)) throw new Error("Invalid figure reference.");
         const file = await sandbox.readFileToBuffer({ path: `result/${name}` });
@@ -190,68 +118,112 @@ async function readParseResult(sandbox: Sandbox) {
   return { ...result, passages };
 }
 
-export async function processCloudTextbook(id: number) {
-  const job = await claimJob(id);
-  if (!job) return;
-  let sandbox: Sandbox | undefined;
-  let stop = true;
+function sandboxStatus(error: unknown) {
+  return (error as { response?: { status?: number } } | null)?.response?.status;
+}
+
+function sandboxGone(error: unknown) {
+  return [404, 410].includes(sandboxStatus(error) ?? 0);
+}
+
+async function stopSandbox(sandbox: Sandbox) {
   try {
-    if (job.sandbox_id && job.command_id) {
-      sandbox = await Sandbox.get({ name: job.sandbox_id });
-      const command = await sandbox.getCommand(job.command_id);
-      let exitCode = command.exitCode;
-      if (exitCode === null) {
-        const signal = AbortSignal.timeout(3000);
-        try {
-          exitCode = (await command.wait({ signal })).exitCode;
-        } catch (error) {
-          if (!signal.aborted) throw error;
-        }
-      }
-      if (exitCode === null) {
-        await reschedule(job, sandbox.name, command.cmdId);
-        stop = false;
-        return;
-      }
-      if (exitCode !== 0) {
-        const stderr = await command.stderr().catch(() => "");
-        console.error("MinerU command exited", exitCode, stderr.slice(-2000));
-        throw new Error("MinerU command failed.");
-      }
-      const result = await readParseResult(sandbox);
-      await saveResult(job, result.passages, result.message, Boolean(result.missing_figures));
-    } else {
-      const minutes = Number(process.env.TEXTBOOK_SANDBOX_MINUTES ?? 45);
-      if (!Number.isInteger(minutes) || minutes < 5 || minutes > 45) throw new Error("TEXTBOOK_SANDBOX_MINUTES must be between 5 and 45 on Hobby.");
-      sandbox = await Sandbox.create({ image: "vercel/sandbox/python:3.14", persistent: false, timeout: minutes * 60_000, resources: { vcpus: 2 } });
-      const command = await startParser(job, sandbox);
-      await reschedule(job, sandbox.name, command.cmdId);
-      stop = false;
-    }
+    await sandbox.stop();
   } catch (error) {
-    const invalid = error instanceof InvalidTextbook;
-    console.error("Textbook parsing failed", job.textbook_id, error instanceof Error ? error.message : "Unknown failure");
-    await recordFailure(job, invalid ? error.message : "Textbook parsing failed after retries. Check the deployment logs.", !invalid);
-  } finally {
-    if (stop && sandbox) await sandbox.stop().catch(() => undefined);
+    if (!sandboxGone(error)) throw error;
   }
 }
 
-export async function nextCloudTextbookCheck(id: number) {
-  const result = await (await cloudDatabase()).execute({
-    sql: `SELECT j.next_check FROM textbook_sandbox_jobs j JOIN textbook_imports i USING (textbook_id)
-      WHERE j.textbook_id = ? AND i.status IN ('queued', 'processing')`,
-    args: [id],
-  });
-  return result.rows.length ? Number(result.rows[0].next_check) : null;
+async function runRange(job: CloudRange) {
+  let sandbox: Sandbox | undefined;
+  const starting = !job.command_id;
+  let creating = false;
+  let stopped = false;
+  try {
+    if (job.recovering) {
+      // A previous invocation may have created a VM before recording its command.
+      // Reconcile its known name before another attempt can use the slot.
+      try {
+        sandbox = await Sandbox.get({ name: job.sandbox_id });
+      } catch (error) {
+        if (!starting || !sandboxGone(error)) throw error;
+        stopped = true;
+      }
+      if (starting) {
+        if (sandbox) {
+          await stopSandbox(sandbox);
+          sandbox = undefined;
+          stopped = true;
+        }
+        throw new Error("Recovered an incomplete Sandbox start.");
+      }
+    }
+    if (starting) {
+      const minutes = Number(process.env.TEXTBOOK_SANDBOX_MINUTES ?? 45);
+      if (!Number.isInteger(minutes) || minutes < 5 || minutes > 45) throw new Error("Invalid Hobby Sandbox duration.");
+      creating = true;
+      sandbox = await Sandbox.create({
+        name: job.sandbox_id, image: "vercel/sandbox/python:3.14", persistent: false,
+        timeout: minutes * 60_000, resources: { vcpus: 2 },
+      });
+      const command = await startParser(job, sandbox);
+      await rescheduleRange(job, command.cmdId);
+      return;
+    }
+    const running = sandbox!;
+    const command = await running.getCommand(job.command_id!);
+    await readPagePlan(job, running);
+    let exitCode = command.exitCode;
+    if (exitCode === null) {
+      const signal = AbortSignal.timeout(3000);
+      try {
+        exitCode = (await command.wait({ signal })).exitCode;
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    }
+    if (exitCode === null) {
+      await rescheduleRange(job, command.cmdId);
+      return;
+    }
+    if (exitCode !== 0) throw new Error(`MinerU command exited with status ${exitCode}.`);
+    await readPagePlan(job, running);
+    const result = await readParseResult(job, running);
+    await stopSandbox(running);
+    stopped = true;
+    sandbox = undefined;
+    await finishRange(job, result.passages, result.message, Boolean(result.keep_source || result.missing_figures));
+  } catch (error) {
+    // Retain the slot if an unreachable Sandbox might still be running.
+    const status = sandboxStatus(error) ?? 0;
+    const uncertainCreation = creating && (status < 400 || status >= 500 || status === 409);
+    if (sandbox) await stopSandbox(sandbox);
+    else if (!stopped && (uncertainCreation || (job.recovering && !creating && !sandboxGone(error)))) throw error;
+    const invalid = error instanceof InvalidTextbook;
+    console.error("Textbook range failed", job.textbook_id, job.first_page, error instanceof Error ? error.name : "Unknown failure");
+    const range = job.first_page ? `Pages ${job.first_page}–${job.last_page}` : "Textbook";
+    await failRange(job, invalid ? error.message : `${range} could not be parsed after retries.`, !invalid);
+  }
 }
 
+export async function processCloudTextbook(id: number) {
+  const results = await Promise.allSettled((await claimRanges(id)).map(runRange));
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
+}
+
+export { nextRangeCheck as nextCloudTextbookCheck };
+
 export async function dueCloudTextbooks() {
+  const now = Date.now();
   const result = await (await cloudDatabase()).execute({
     sql: `SELECT j.textbook_id FROM textbook_sandbox_jobs j JOIN textbook_imports i USING (textbook_id)
-      WHERE i.status IN ('queued', 'processing') AND j.next_check <= ?
-      ORDER BY j.next_check, j.textbook_id LIMIT 50`,
-    args: [Date.now()],
+          WHERE i.status IN ('queued', 'processing') AND (j.next_check <= ? OR EXISTS (
+            SELECT 1 FROM textbook_parse_ranges r WHERE r.textbook_id = j.textbook_id
+              AND r.status IN ('queued', 'processing') AND r.next_check <= ?
+          ))
+          ORDER BY j.textbook_id LIMIT 50`,
+    args: [now, now],
   });
   return result.rows.map(row => Number(row.textbook_id));
 }
@@ -260,8 +232,8 @@ export async function deleteCompletedSources(remove: (source: string) => Promise
   const db = await cloudDatabase();
   const result = await db.execute({
     sql: `SELECT i.textbook_id, i.source_key FROM textbook_imports i JOIN textbook_sandbox_jobs j USING (textbook_id)
-      WHERE i.status IN ('review', 'published', 'failed') AND j.source_deleted = 0 AND j.next_check <= ?
-      ORDER BY j.next_check LIMIT 10`,
+          WHERE i.status IN ('review', 'published', 'failed') AND j.source_deleted = 0 AND j.next_check <= ?
+          ORDER BY j.next_check LIMIT 10`,
     args: [Date.now()],
   });
   for (const source of result.rows) {

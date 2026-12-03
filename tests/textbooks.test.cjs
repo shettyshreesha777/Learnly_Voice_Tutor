@@ -86,6 +86,7 @@ test("hosted textbook extraction commits before source cleanup and stays private
   const { Sandbox } = await import("@vercel/sandbox");
   const { cloudDatabase } = await import("../lib/cloud-db.ts");
   const jobs = await import("../lib/textbook-cloud-jobs.ts");
+  const ranges = await import("../lib/textbook-ranges.ts");
   const library = await import("../lib/textbook-library.ts");
   const db = await cloudDatabase();
   const teacher = await db.execute("INSERT INTO teachers (username, password_hash) VALUES ('hosted-test', 'test')");
@@ -100,7 +101,7 @@ test("hosted textbook extraction commits before source cleanup and stays private
   assert.deepEqual(deleted, []);
 
   await db.execute({
-    sql: "UPDATE textbook_sandbox_jobs SET sandbox_id = 'sandbox', command_id = 'parser' WHERE textbook_id = ?",
+    sql: "UPDATE textbook_parse_ranges SET status = 'processing', sandbox_id = 'sandbox', command_id = 'parser', attempt = 1 WHERE textbook_id = ?",
     args: [id],
   });
   const manifest = Buffer.from(JSON.stringify({
@@ -109,7 +110,8 @@ test("hosted textbook extraction commits before source cleanup and stays private
   }));
   t.mock.method(Sandbox, "get", async () => ({
     getCommand: async () => ({ exitCode: null, wait: async () => ({ exitCode: 0 }) }),
-    readFileToBuffer: async ({ path }) => path.endsWith(".json") ? manifest : Buffer.from([1, 2, 3]),
+    readFileToBuffer: async ({ path }) => path.endsWith("learnly-plan.json") ? Buffer.from('{"total_pages":4}')
+      : path.endsWith(".json") ? manifest : Buffer.from([1, 2, 3]),
     stop: async () => {},
   }));
   assert.notEqual(await jobs.nextCloudTextbookCheck(id), null);
@@ -128,4 +130,47 @@ test("hosted textbook extraction commits before source cleanup and stays private
   assert.equal(await library.publishTextbook(id), true);
   assert.equal((await library.searchTextbooks(scope, "triangles")).passages[0].title, "Geometry");
   assert.equal((await library.searchTextbooks({ ...scope, board: "ICSE" }, "triangles")).status, "no_textbook");
+
+  const largeScope = { ...scope, grade: "Class 8" };
+  const largeId = await jobs.enqueueCloudTextbook({ ...largeScope, filename: "Large.pdf", size: 70_000_000 },
+    Number(teacher.lastInsertRowid), "large.pdf", ".pdf");
+  const otherId = await jobs.enqueueCloudTextbook(selection, Number(teacher.lastInsertRowid), "other.pdf", ".pdf");
+  const [first] = await ranges.claimRanges(largeId);
+  assert.equal(first.first_page, 1);
+  const pageCount = first.last_page * 2 + 2;
+  await ranges.savePagePlan(first, pageCount);
+  const [second] = await ranges.claimRanges(largeId);
+  assert.equal(second.first_page, first.last_page + 1);
+  assert.deepEqual(await ranges.claimRanges(otherId), [], "The limit applies across textbooks");
+  assert.deepEqual(await ranges.claimRanges(largeId), [], "The third range waits for a slot");
+
+  const passage = (page, text) => ({ page, text, heading: "Geometry", kind: "text", figures: [] });
+  await ranges.finishRange(second, [passage(second.first_page, "Triangles in the second range.")], null, false);
+  await ranges.failRange(first, "A temporary timeout.", true);
+  const [last] = await ranges.claimRanges(largeId);
+  assert.equal(last.last_page, pageCount);
+  await ranges.finishRange(last, [passage(last.first_page, "Triangles in the last range.")], null, false);
+  assert.equal((await library.textbookPreview(largeId, 0)).book.status, "processing");
+  assert.equal(await library.publishTextbook(largeId), false);
+  assert.equal((await library.searchTextbooks(largeScope, "triangles")).status, "no_textbook");
+  await jobs.deleteCompletedSources(remove);
+  assert.deepEqual(deleted, [source]);
+
+  await db.execute({ sql: "UPDATE textbook_parse_ranges SET next_check = 0 WHERE textbook_id = ? AND first_page = 1", args: [largeId] });
+  const [retried] = await ranges.claimRanges(largeId);
+  assert.equal(retried.attempt, 2);
+  await ranges.finishRange(retried, Array.from({ length: 30 }, () => passage(1, "Triangles in the first range.")), null, false);
+  await ranges.finishRange(first, [passage(1, "Stale retry data.")], null, false);
+  const firstPage = await library.textbookPreview(largeId, 0);
+  assert.equal(firstPage.book.status, "review");
+  assert.equal(firstPage.hasMore, true);
+  assert.equal(firstPage.passages.length, 30);
+  assert.ok(firstPage.passages.every(item => item.page === 1));
+  const nextPage = await library.textbookPreview(largeId, firstPage.passages.at(-1).id);
+  assert.deepEqual(nextPage.passages.map(item => item.page), [second.first_page, last.first_page]);
+  assert.equal(nextPage.hasMore, false);
+  assert.equal(await library.publishTextbook(largeId), true);
+  assert.equal((await library.searchTextbooks(largeScope, "triangles")).status, "match");
+  await jobs.deleteCompletedSources(remove);
+  assert.deepEqual(deleted, [source, "large.pdf"]);
 });

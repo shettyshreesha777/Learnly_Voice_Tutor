@@ -15,7 +15,7 @@ export default async function TeacherPage() {
         <div className="entry-navigation"><Link href="/">Learnly home</Link><TeacherSignOut /></div>
         <h1 id="teacher-heading">Curriculum textbooks</h1>
         <p>Choose where the textbook belongs in the curriculum, then select the file.</p>
-        <TextbookLibrary boards={curriculumBoards()} maxBytes={textbookLimitBytes()} hosted={hostedTextbooks()} />
+        <TextbookLibrary boards={curriculumBoards()} maxBytes={textbookLimitBytes(hostedTextbooks() ? 100 : 15)} hosted={hostedTextbooks()} />
       </section>
     </main>
   );
